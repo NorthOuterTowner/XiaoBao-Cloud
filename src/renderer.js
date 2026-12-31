@@ -9,6 +9,7 @@ import { Live25D, FAMILY } from './live25d.js';
 import { Reminders, choices, DEFAULT_CONFIG } from './reminders.js';
 import { Bubble } from './bubble.js';
 import { language, onLanguage } from './i18n.js';
+import { TREATS, DEFAULT_TREAT, treatOn } from './treats.js';
 
 // Break reminders. The bubble waits for the cat's wave, then for an answer this long
 // before assuming the user just went; a reply stays up this long.
@@ -23,14 +24,9 @@ const PICK_SECONDS = 10;
 
 const SPRITE_BASE = '../assets/sprites/';
 const HEART_ICON = '../icons/icons8-heart-48.png';
-// The treat, one image per bite taken. All three are drawn on a common canvas at a
-// common scale by tools/build_treat.py, so swapping between them makes the fish
-// shrink in place instead of jumping about. Past the end of this list it is gone.
-const TREAT_STAGES = [
-  '../icons/fish.png',
-  '../icons/fish_bitten.png',
-  '../icons/fish_crumbs.png',
-];
+// How often to check which treat the feed menu item gives (src/treats.js), so a cat
+// left running over midnight into or out of a limited-time treat switches on the day.
+const TREAT_CHECK_SECONDS = 60;
 
 // Short cross-fade on every action change. The art comes from three separate
 // generator runs, so handing over between families can pop; 90ms of blend hides it
@@ -51,7 +47,8 @@ const WALK_SPEED = 51;
 // How far to the side of the cat's centre a heart pops, in screen pixels.
 const HEART_OFFSET = 48;
 // Treat *length* as a fraction of the cat's height -- the fish is long and thin, so
-// sizing it by height would make a dried fish longer than the cat is tall.
+// sizing it by height would make a dried fish longer than the cat is tall. Each treat
+// multiplies this by its own `scale` (src/treats.js).
 const TREAT_SCALE = 0.45;
 // How far to the side of the cat's centre the treat lands, as a fraction of the
 // cat's sitting height. The front-facing feeding frames draw the mouth a little left
@@ -61,15 +58,11 @@ const TREAT_SCALE = 0.45;
 // margin the box has around the cat moves whenever the asset pipeline's global
 // scale does, and box fractions silently drifted with it.
 const TREAT_MOUTH_X = -0.096;
-// Where the fish comes to rest: its centre this many sitting-heights above the
-// floor: the mouth line, between the open mouth of feed_wait (canvas y ~158) and the
-// lower, closed chewing mouth (y ~170). The fall stops here.
+// Where the treat comes to rest: the mouth line, this many sitting-heights above the
+// floor, between the open mouth of feed_wait (canvas y ~158) and the lower, closed
+// chewing mouth (y ~170). The fall stops here. Which point of the treat goes on the
+// mouth is the treat's own `bite` and `hold` (src/treats.js).
 const TREAT_MOUTH = 0.564;
-// The fish is held crosswise in the mouth by its head end, the body sticking out to
-// the cat's left (screen right): this fraction of the fish image's width, measured
-// from its head end, sits on the mouth. 0.22 is where the bitten-down pieces start,
-// so the fish still reaches the mouth after each bite.
-const TREAT_BITE = 0.22;
 // How far the mouse has to move with the button down before a click becomes a drag.
 const DRAG_THRESHOLD = 4;
 // Proof of life for the main process while the cat holds the mouse.
@@ -454,80 +447,122 @@ function updateHit() {
 
 // ---- the treat ------------------------------------------------------------------------
 
+// The treat the feed menu item gives right now, a key of TREATS. Kept by checkTreat.
+let treatName = DEFAULT_TREAT;
+// The last treat the menu and the Settings slider were told about.
+let announcedTreat = null;
+// Set from the WebView's devtools to try a treat out of season (see __catDebug).
+let forcedTreat = null;
+// The meal on screen: the offer it belongs to, and which treat it is. Settled the
+// first time that offer shows, so a meal running over midnight on the last day of an
+// event does not turn into a fish between bites.
+let meal = null;
+// Every stage of every treat, decoded up front (see main), by URL.
+const treatArt = new Map();
+
 /**
- * Drawn size of the fish, keeping its own aspect.
- *
- * The fish has an *absolute* size, not scaled to the cat. Its length is a fraction of
- * the default cat height (TARGET_SIT_HEIGHT = 124px), so at 100% the fish is exactly
- * as long as a default-sized cat. Resizing the cat does NOT change the fish.
- * TREAT_SCALE is the default; the slider replaces it.
+ * Work out which treat the feed menu item gives, from the date, and tell the native
+ * menu and the Settings slider when that changes, so both name what actually falls.
  */
-function treatBox() {
-  const scale = settings ? settings.fishScale : TREAT_SCALE;
+function checkTreat() {
+  treatName = forcedTreat ?? treatOn();
+  if (treatName === announcedTreat) return;
+  announcedTreat = treatName;
+  settings.setTreatLabel(TREATS[treatName].sizeLabel);
+  window.pet.setTreat(treatName);
+}
+
+/**
+ * Drawn size of a treat, keeping its own aspect, or null while its picture is still
+ * being decoded and the aspect is not known yet.
+ *
+ * The treat has an *absolute* size, not scaled to the cat. Its length is a fraction of
+ * the default cat height (TARGET_SIT_HEIGHT = 124px), so at 100% a fish is exactly as
+ * long as a default-sized cat. Resizing the cat does NOT change the treat.
+ * TREAT_SCALE is the default; the slider replaces it, and the treat's own `scale`
+ * goes on top.
+ */
+function treatBox(treat) {
+  // Every stage of a treat is on one canvas, so the first one's size is all of them.
+  const art = treatArt.get(treat.stages[0]);
+  if (!art?.naturalWidth) return null;
+  const scale = (settings ? settings.fishScale : TREAT_SCALE) * treat.scale;
   const width = Math.round(TARGET_SIT_HEIGHT * scale);
-  const ratio =
-    treatEl.naturalWidth && treatEl.naturalHeight
-      ? treatEl.naturalHeight / treatEl.naturalWidth
-      : 1;
-  return { width, height: Math.max(1, Math.round(width * ratio)) };
+  const height = Math.max(1, Math.round((width * art.naturalHeight) / art.naturalWidth));
+  return { width, height };
 }
 
 /** Left edge the treat is currently placed at, so the DOM is only written on change. */
 let treatLeft = null;
 
+function hideTreat() {
+  if (treatEl.hidden) return;
+  treatEl.hidden = true;
+  treatLeft = null;
+}
+
 /**
  * Show the food wherever the brain says it is, or nothing at all.
  *
- * `brain.offer` is the single source of truth: it appears when a fish is offered, its
+ * `brain.offer` is the single source of truth: it appears when a treat is offered, its
  * `bites` count picks the stage, and it is cleared once the cat swallows or gives up
  * -- so the treat cannot linger after the meal or outlive a cat picked up mid-bite.
  *
- * Only a fish is ever drawn. A dragged file deliberately has no sprite: putting a
- * fish on the floor for it would tell the user the cat ate a fish, when what actually
- * went down was their file.
+ * Only food from the menu is ever drawn. A dragged file deliberately has no sprite:
+ * putting a fish in the cat's mouth for it would tell the user the cat ate a fish,
+ * when what actually went down was their file.
  */
 function placeTreat() {
   const offer = brain.offer;
-  const bites = offer?.bites ?? 0;
-  // Only a fish, and only once the cat has arrived and started opening its mouth
-  // (`ready`). Before that the offer exists but the cat is still walking over, so
-  // nothing should fall yet. A dragged file never has `auto`, so never a sprite:
-  // putting a fish on the floor for it would say the cat ate a fish, not the file.
-  const src = offer && offer.auto && offer.ready ? TREAT_STAGES[bites] : undefined;
-
-  if (!src) {
-    if (!treatEl.hidden) {
-      treatEl.hidden = true;
-      treatLeft = null;
-    }
+  // Only once the cat has arrived and started opening its mouth (`ready`). Before that
+  // the offer exists but the cat is still walking over, so nothing should fall yet. A
+  // dragged file never has `auto`, so never a sprite.
+  if (!offer || !offer.auto || !offer.ready) {
+    hideTreat();
+    return;
+  }
+  if (meal?.offer !== offer) meal = { offer, treat: TREATS[treatName] };
+  const { treat } = meal;
+  const src = treat.stages[offer.bites ?? 0];
+  // Past the last stage it has been eaten. A picture still being decoded waits a
+  // frame rather than dropping in at the wrong shape.
+  const box = src ? treatBox(treat) : null;
+  if (!box) {
+    hideTreat();
     return;
   }
 
-  const { width, height } = treatBox();
-  // In the cat's mouth, held by its head. The body sticks out over the cat's cheek
-  // and stays inside the cat's own box, so it never hangs off the screen edge.
+  const { width, height } = box;
+  // In the cat's mouth, held at the treat's `bite` point. The rest sticks out over the
+  // cat's cheek and stays inside the cat's own box, so it never hangs off the screen
+  // edge.
   const mouthX = offer.x + stage.catSize / 2 + sitPx() * TREAT_MOUTH_X;
-  const left = Math.round(mouthX - width * TREAT_BITE);
+  const left = Math.round(mouthX - width * treat.bite);
   // The mouth's height: the top of the cat's box is `catTop()` window pixels down.
-  // `bottom` is measured up from the window's bottom edge.
+  // `bottom` is measured up from the window's bottom edge, with the treat's `hold`
+  // point on the mouth line.
   const mouthBottom = Math.round(
-    window.innerHeight - (catTop() + groundInBox() - sitPx() * TREAT_MOUTH) - height / 2
+    window.innerHeight -
+      (catTop() + groundInBox() - sitPx() * TREAT_MOUTH) -
+      height * (1 - treat.hold)
   );
 
+  // Before showing it, so a new meal never shows the last picture of the previous one,
+  // which may have been a different treat.
+  if (treatEl.getAttribute('src') !== src) treatEl.setAttribute('src', src);
   if (treatEl.hidden) {
     treatEl.width = width;
     treatEl.height = height;
     treatEl.style.bottom = `${mouthBottom}px`;
-    // How far up the fall starts, set per drop so the fish always comes in from off
+    // How far up the fall starts, set per drop so the treat always comes in from off
     // the top of the screen rather than a fixed distance above where it lands.
     // Showing the element is what starts the drop animation, so set this first.
     treatEl.style.setProperty('--drop', `${-(window.innerHeight - mouthBottom)}px`);
     treatEl.hidden = false;
-    // Only when a fish starts to drop, not on each bite (those swap the image of a
-    // treat already showing), so one fish makes one sound.
+    // Only when a treat starts to drop, not on each bite (those swap the image of a
+    // treat already showing), so one treat makes one sound.
     audio.play('giveFish');
   }
-  if (treatEl.getAttribute('src') !== src) treatEl.setAttribute('src', src);
   if (left !== treatLeft) {
     treatLeft = left;
     treatEl.style.left = `${left}px`;
@@ -838,11 +873,15 @@ async function main() {
       return made.get(frame);
     });
   }
-  // Decode every stage of the treat up front. The swaps happen mid-chew, and a blank
-  // frame while the next one loads would read as the fish vanishing a bite early.
-  for (const src of TREAT_STAGES) {
-    const preload = new Image();
-    preload.src = src;
+  // Decode every stage of every treat up front. The swaps happen mid-chew, and a blank
+  // frame while the next one loads would read as the treat vanishing a bite early.
+  // The first stage's size is also what the treat's drawn size is worked out from.
+  for (const { stages } of Object.values(TREATS)) {
+    for (const src of stages) {
+      const art = new Image();
+      art.src = src;
+      treatArt.set(src, art);
+    }
   }
   const info = await window.pet.stage();
   applyStage(info);
@@ -864,7 +903,7 @@ async function main() {
   });
   reminders = new Reminders({ config: settings.reminders });
   bubble = new Bubble();
-  // The cat-size slider resizes the live cat; the fish-size one is read when a fish
+  // The cat-size slider resizes the live cat; the treat-size one is read when a treat
   // next appears, so it needs no callback.
   settings.onCatSize = () => relayoutForSize();
   // The stage above was laid out before Settings existed, at scale 1. A size saved in
@@ -874,6 +913,10 @@ async function main() {
   // once now, for what was saved, and again whenever the switch is flicked.
   window.pet.setLanguage(language());
   onLanguage((lang) => window.pet.setLanguage(lang));
+  // The same goes for which treat the feed item gives. Checked again every minute, so
+  // a cat left running over midnight into the Spring Festival switches on the day.
+  checkTreat();
+  setInterval(checkTreat, TREAT_CHECK_SECONDS * 1000);
 
   wireEvents();
 
@@ -892,6 +935,13 @@ async function main() {
     reminders,
     bubble,
     settings,
+    // Try a treat out of season: forceTreat('dumpling'), then the feed menu item.
+    // forceTreat(null) goes back to the calendar.
+    forceTreat: (name) => {
+      forcedTreat = Object.hasOwn(TREATS, String(name)) ? name : null;
+      checkTreat();
+      return treatName;
+    },
   };
 
   let last = performance.now();

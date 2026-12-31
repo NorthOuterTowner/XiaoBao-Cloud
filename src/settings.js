@@ -157,10 +157,22 @@ export class Settings {
   /**
    * Fish length as a fraction of the cat's height. At the top of the range this is
    * 1.0 -- a fish as tall as the cat -- which is why the renderer sizes the fish off
-   * the cat's current drawn height.
+   * the cat's current drawn height. The same slider sizes whatever treat the feed
+   * menu item gives; see setTreatLabel.
    */
   get fishScale() {
     return this.values.fishScale / 100;
+  }
+
+  /**
+   * Name the treat-size slider after the treat the feed menu item gives now: an i18n
+   * key, `sizeLabel` in src/treats.js. The value and its range stay the same.
+   */
+  setTreatLabel(key) {
+    const label = this.labels.fishScale;
+    if (!label || label.key === key) return;
+    label.key = key;
+    label.name.textContent = t(key);
   }
 
   /**

@@ -50,6 +50,12 @@ window.pet = {
   setLanguage: (lang) => send('set_language', { lang }),
 
   /**
+   * The treat the feed menu item gives now, 'fish' or 'dumpling' (src/treats.js), so
+   * the native menu can name it. Which picture falls is still the page's business.
+   */
+  setTreat: (treat) => send('set_treat', { treat }),
+
+  /**
    * Menu and tray commands, as `{ name, ...data }`. Names: 'come' (carries `x`),
    * 'walk', 'feed', 'tilt', 'wave', 'groom', 'sleep', 'wake', 'pause', 'resume', and
    * the answers to a dropped file, 'eat' and 'cancelFeed'.

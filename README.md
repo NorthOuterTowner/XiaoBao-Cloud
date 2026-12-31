@@ -45,6 +45,12 @@ is over by the tray when you click it -- close enough that the cat walks a step 
 at most. It then eats it in three bites, and the fish on the floor goes whole, bitten,
 crumbs, gone as it does. "Pause" freezes everything, down to the frame it is showing.
 
+Over the 2027 Spring Festival, from New Year's Eve on 5 February to the Lantern
+Festival on 20 February, "Give a fish" becomes "Give a dumpling" and a dumpling falls
+instead -- with a fish filling, this being a cat. The dates are local calendar days,
+both included, and live in `src/treats.js`; a cat left running over midnight switches
+within a minute.
+
 The cat's own right-click menu borrows focus for as long as it is open. The window is
 not focusable everywhere else, but a popup menu whose owner cannot take focus is
 one Windows will not dismiss when you click away from it -- it used to sit there until
@@ -360,7 +366,7 @@ The pipeline is Python and needs Pillow, numpy and scipy:
 pip install -r requirements.txt
 npm run assets          # build assets/sprites
 npm run assets:probe    # numbered contact sheets only, to identify frames
-npm run treat           # the fish sprite, from the raw drawing
+npm run treat           # the fish and dumpling sprites, from the raw drawings
 ```
 
 Eleven source sheets are cut into 26 action folders (134 frames) plus a
@@ -376,6 +382,11 @@ common scale*, bottom-aligned and centred. That is the part that matters: it is 
 lets the renderer swap the image between bites and have the fish shrink in place
 rather than jump about and change size. Treats are found by dilating the alpha before
 labelling, so the pile of crumbs groups as one treat instead of a dozen specks.
+
+The dumpling, `rsrc/raw/dumpling/dumpling_source.png`, goes through the same tool with
+one difference: its stages are lined up on their left edge instead of centred. The cat
+holds a dumpling by its left horn and eats it from that end, so the bitten edge has to
+stay in its mouth. `python tools/build_treat.py dumpling` rebuilds just that one.
 
 ### Keeping the cat one size
 

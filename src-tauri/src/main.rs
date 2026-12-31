@@ -94,6 +94,10 @@ struct Pet {
     /// Which language the menu is in. The page owns the choice (it is made in the
     /// Settings panel) and pushes it here; until it does, the labels are English.
     chinese: AtomicBool,
+    /// The treat the feed item gives, a name from FEED_LABELS. The page owns this too
+    /// (the dates are in src/treats.js) and pushes it with `set_treat`; until it does,
+    /// it is the fish.
+    treat: Mutex<&'static str>,
     /// Whether the window is currently taking mouse input. Mirrors the window so the
     /// watchdog knows whether a silent page is dangerous or harmless.
     grabbing: AtomicBool,
@@ -110,6 +114,7 @@ impl Pet {
         Self {
             paused: AtomicBool::new(false),
             chinese: AtomicBool::new(false),
+            treat: Mutex::new(FEED_LABELS[0].0),
             grabbing: AtomicBool::new(false),
             last_beat: Mutex::new(Instant::now()),
             layout: Mutex::new(None),
@@ -208,13 +213,32 @@ fn heartbeat(pet: State<'_, Pet>) {
 /// tray was built with -- the tick on Pause and the tray's own handle stay valid.
 #[tauri::command]
 fn set_language(pet: State<'_, Pet>, lang: String) {
-    let chinese = lang.starts_with("zh");
-    pet.chinese.store(chinese, Ordering::SeqCst);
+    pet.chinese.store(lang.starts_with("zh"), Ordering::SeqCst);
+    relabel(&pet);
+}
+
+/// The treat the feed item gives, pushed on startup and whenever the date moves into
+/// or out of a limited-time one: a dumpling over the Spring Festival, otherwise the
+/// fish. Only the label depends on it; the page draws whichever treat it is. A name
+/// not in FEED_LABELS is ignored rather than leaving the item blank.
+#[tauri::command]
+fn set_treat(pet: State<'_, Pet>, treat: String) {
+    let Some(&(name, ..)) = FEED_LABELS.iter().find(|(name, ..)| *name == treat) else {
+        return;
+    };
+    *pet.treat.lock().unwrap() = name;
+    relabel(&pet);
+}
+
+/// Put the current language and treat on every item of the menu already built.
+fn relabel(pet: &Pet) {
+    let chinese = pet.chinese.load(Ordering::SeqCst);
+    let treat = *pet.treat.lock().unwrap();
     if let Some(menu) = pet.menu.lock().unwrap().as_ref() {
         for (id, item) in &menu.items {
-            let _ = item.set_text(label(id, chinese));
+            let _ = item.set_text(label(id, chinese, treat));
         }
-        let _ = menu.pause.set_text(label("pause", chinese));
+        let _ = menu.pause.set_text(label("pause", chinese, treat));
     }
 }
 
@@ -259,11 +283,10 @@ const MENU_ORDER: &[&str] = &[
 ];
 
 /// Each item as (id, English, Chinese). The page's own strings live in src/i18n.js;
-/// these are the ones only the platform can draw.
+/// these are the ones only the platform can draw. "feed" is in FEED_LABELS.
 const MENU_LABELS: &[(&str, &str, &str)] = &[
     ("come", "Come here", "过来这边"),
     ("walk", "Go for a walk", "去散散步"),
-    ("feed", "Give a fish", "喂条小鱼"),
     ("tilt", "Head tilt", "歪歪头"),
     ("wave", "Wave", "挥挥手"),
     ("groom", "Groom", "舔毛"),
@@ -274,21 +297,38 @@ const MENU_LABELS: &[(&str, &str, &str)] = &[
     ("quit", "Quit", "退出"),
 ];
 
-fn label(id: &str, chinese: bool) -> &'static str {
-    MENU_LABELS
+/// The feed item is named after the treat it gives, as (treat, English, Chinese). The
+/// first is the default, the fish; the page says which one is current (see Pet).
+const FEED_LABELS: &[(&str, &str, &str)] = &[
+    ("fish", "Give a fish", "喂条小鱼"),
+    ("dumpling", "Give a dumpling", "喂个饺子"),
+];
+
+fn label(id: &str, chinese: bool, treat: &str) -> &'static str {
+    let (table, key) = if id == "feed" {
+        (FEED_LABELS, treat)
+    } else {
+        (MENU_LABELS, id)
+    };
+    table
         .iter()
-        .find(|(key, ..)| *key == id)
+        .find(|(name, ..)| *name == key)
         .map_or("", |(_, english, mandarin)| {
             if chinese { mandarin } else { english }
         })
 }
 
 /// One definition, shared by the tray icon and right-clicking the cat itself.
-fn build_menu(app: &AppHandle, paused: bool, chinese: bool) -> tauri::Result<CatMenu> {
+fn build_menu(
+    app: &AppHandle,
+    paused: bool,
+    chinese: bool,
+    treat: &str,
+) -> tauri::Result<CatMenu> {
     let pause = CheckMenuItem::with_id(
         app,
         "pause",
-        label("pause", chinese),
+        label("pause", chinese, treat),
         true,
         paused,
         None::<&str>,
@@ -302,7 +342,8 @@ fn build_menu(app: &AppHandle, paused: bool, chinese: bool) -> tauri::Result<Cat
             "-" => entries.push(Box::new(PredefinedMenuItem::separator(app)?)),
             "pause" => entries.push(Box::new(pause.clone())),
             _ => {
-                let item = MenuItem::with_id(app, *id, label(id, chinese), true, None::<&str>)?;
+                let text = label(id, chinese, treat);
+                let item = MenuItem::with_id(app, *id, text, true, None::<&str>)?;
                 entries.push(Box::new(item.clone()));
                 items.push((*id, item));
             }
@@ -321,7 +362,7 @@ fn on_menu(app: &AppHandle, event: &MenuEvent) {
             let x = cursor_on_stage(app).map_or(Value::Null, |(x, _)| json!(x));
             command(app, "come", json!({ "x": x }));
         }
-        // No position: the fish drops in next to the cat, wherever that is. The cursor
+        // No position: the treat drops in next to the cat, wherever that is. The cursor
         // is over by the tray when this is clicked, the last place to put dinner.
         id @ ("walk" | "feed" | "tilt" | "wave" | "groom" | "sleep" | "wake") => {
             command(app, id, Value::Null);
@@ -345,8 +386,10 @@ fn on_menu(app: &AppHandle, event: &MenuEvent) {
 }
 
 fn build_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
-    let chinese = app.state::<Pet>().chinese.load(Ordering::SeqCst);
-    let menu = build_menu(app, false, chinese)?;
+    let pet = app.state::<Pet>();
+    let chinese = pet.chinese.load(Ordering::SeqCst);
+    let treat = *pet.treat.lock().unwrap();
+    let menu = build_menu(app, false, chinese, treat)?;
 
     // The resting sit, cropped to the cat by tools/build_icons.py. Compiled in, so
     // the tray can never come up blank because a file went missing.
@@ -572,7 +615,8 @@ fn main() {
             set_interactive,
             heartbeat,
             open_menu,
-            set_language
+            set_language,
+            set_treat
         ])
         .on_menu_event(|app, event| on_menu(app, &event))
         .setup(|app| {
