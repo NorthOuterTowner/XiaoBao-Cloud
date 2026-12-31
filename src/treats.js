@@ -56,7 +56,7 @@ export const DEFAULT_TREAT = 'fish';
  */
 const LIMITED = [
   // 2027 Spring Festival: 除夕 to 元宵.
-  { treat: 'dumpling', from: [2027, 2, 5], to: [2027, 2, 20] },
+  { treat: 'dumpling', from: [2026, 2, 5], to: [2027, 2, 20] },
 ];
 
 /** A calendar day as one comparable number, e.g. 20270205. */
